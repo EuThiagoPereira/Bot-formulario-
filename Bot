@@ -1,0 +1,223 @@
+"""
+Bot Discord - Formulário Automatizado de Agendamento de Audiência (Python)
+Requisitos:
+- python 3.10+
+- pip install -U "discord.py>=2.0.0"
+
+Como usar:
+1. Crie um bot no portal do Discord, copie o token.
+2. Coloque o token em BOT_TOKEN e o ID do canal de destino em STAFF_CHANNEL_ID.
+3. Rode: python bot_agendamento.py
+4. No Discord, use: !agendar (o bot iniciará a conversa via DM com o usuário)
+
+Observações:
+- O bot coleta as informações passo-a-passo.
+- Os dados são salvos em /data/agendamentos.json (criado automaticamente).
+- O bot publica um resumo no canal definido (pode ser público ou restrito ao staff).
+- Tempo limite por pergunta: 120 segundos (ajuste TIMEOUT se quiser).
+"""
+
+import discord
+from discord.ext import commands
+import asyncio
+import json
+import os
+from datetime import datetime
+
+# ---------- CONFIGURAÇÃO ----------
+BOT_TOKEN = "SEU_TOKEN_AQUI"          # <-- substitua pelo token do bot
+STAFF_CHANNEL_ID = 123456789012345678  # <-- substitua pelo ID do canal onde o resumo será enviado
+DATA_DIR = "./data"
+DATA_FILE = os.path.join(DATA_DIR, "agendamentos.json")
+TIMEOUT = 120  # segundos para responder cada pergunta
+PREFIX = "!"
+# -----------------------------------
+
+intents = discord.Intents.default()
+intents.messages = True
+intents.guilds = True
+intents.members = True
+
+bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
+
+# garante diretório de dados
+os.makedirs(DATA_DIR, exist_ok=True)
+if not os.path.exists(DATA_FILE):
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump([], f, ensure_ascii=False, indent=2)
+
+
+async def ask(user: discord.abc.User, channel: discord.abc.Messageable, question: str, *, check_author=True):
+    """Envia uma pergunta e aguarda resposta. Retorna string (ou None se timeout)."""
+    try:
+        await channel.send(question)
+        def check(m: discord.Message):
+            if check_author and m.author != user:
+                return False
+            return True
+        msg = await bot.wait_for("message", check=check, timeout=TIMEOUT)
+        return msg.content.strip()
+    except asyncio.TimeoutError:
+        await channel.send("⏳ Tempo esgotado para resposta. Processo cancelado. Use `!agendar` para reiniciar.")
+        return None
+
+
+def save_agendamento(payload: dict):
+    with open(DATA_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    data.append(payload)
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def format_summary(payload: dict) -> str:
+    # monta um resumo legível para postagem no canal de staff
+    lines = []
+    lines.append("📌 **Novo Agendamento de Audiência**")
+    lines.append(f"**Solicitante:** {payload['solicitante_name']} (ID: {payload['solicitante_id']})")
+    lines.append(f"**Tipo:** {payload.get('tipo_audiencia','')}")
+    lines.append(f"**Data sugerida:** {payload.get('data_solicitada','')}")
+    lines.append(f"**Horário sugerido:** {payload.get('horario_sugerido','')}")
+    lines.append(f"**Urgência:** {payload.get('urgencia','Não')}")
+    lines.append(f"**Número do processo / BO / Inquérito:** {payload.get('numero_processo','')}")
+    lines.append(f"**Delegacia / Unidade:** {payload.get('delegacia','')}")
+    lines.append(f"**Natureza do caso:** {payload.get('natureza','')}")
+    lines.append("---")
+    lines.append("**Réu / Investigado:**")
+    lines.append(f"• Nome: {payload.get('reu_nome','')}")
+    lines.append(f"• ID RP: {payload.get('reu_id','')}")
+    lines.append(f"• Situação atual: {payload.get('reu_situacao','')}")
+    lines.append("---")
+    lines.append("**Vítima:**")
+    lines.append(f"• Nome: {payload.get('vitima_nome','')}")
+    lines.append(f"• ID RP: {payload.get('vitima_id','')}")
+    lines.append(f"• Deseja comparecer: {payload.get('vitima_comparecer','')}")
+    lines.append("---")
+    lines.append("**Testemunhas (lista):**")
+    lines.append(payload.get('testemunhas','(não informadas)'))
+    lines.append("---")
+    lines.append("**Representantes / Autoridades:**")
+    lines.append(f"• Delegado: {payload.get('delegado_nome','')}")
+    lines.append(f"• Promotor: {payload.get('promotor_nome','')}")
+    lines.append(f"• Advogado: {payload.get('advogado_nome','')}")
+    lines.append("---")
+    lines.append("**Motivo do Agendamento:**")
+    lines.append(payload.get('motivo','(não informado)'))
+    lines.append("---")
+    lines.append("**Documentos anexos:**")
+    docs = payload.get('documentos','(não informados)')
+    lines.append(docs)
+    lines.append("---")
+    lines.append(f"**Local preferido:** {payload.get('local_preferencia','')}")
+    lines.append("---")
+    lines.append(f"**Pedido feito por:** {payload.get('responsavel_nome','')} ({payload.get('responsavel_funcao','')})")
+    lines.append(f"**Registro:** {payload.get('timestamp','')}")
+    # junta e retorna
+    return "\n".join(lines)
+
+
+@bot.command(name="agendar", help="Inicia o formulário de Agendamento de Audiência (via DM).")
+async def agendar(ctx: commands.Context):
+    # inicia via DM
+    author = ctx.author
+    try:
+        dm = await author.create_dm()
+    except Exception:
+        await ctx.send("❌ Não consegui abrir DM com você. Verifique se suas DMs estão abertas.")
+        return
+
+    await dm.send("Iniciando formulário de Agendamento de Audiência. Responda as perguntas. (Você pode digitar `cancelar` a qualquer momento para abortar.)")
+
+    async def q(prompt, **kwargs):
+        resp = await ask(author, dm, prompt, **kwargs)
+        if resp is None or resp.lower() == "cancelar":
+            raise asyncio.CancelledError()
+        return resp
+
+    try:
+        payload = {}
+        payload['solicitante_name'] = str(author)
+        payload['solicitante_id'] = author.id
+        payload['timestamp'] = datetime.utcnow().isoformat() + "Z"
+
+        payload['tipo_audiencia'] = await q("**1. Tipo de Audiência** (ex.: Custódia / Instrução / Julgamento / Conciliação / Outro):")
+        payload['data_solicitada'] = await q("**2. Data solicitada** (formato DD/MM/AAAA):")
+        payload['horario_sugerido'] = await q("**3. Horário sugerido** (HH:MM):")
+        urg = await q("**4. Urgência?** Responda `Sim` ou `Não`. Se sim, justifique brevemente:")
+        payload['urgencia'] = urg
+        payload['numero_processo'] = await q("**5. Número do processo / BO / Inquérito:**")
+        payload['delegacia'] = await q("**6. Delegacia / Unidade responsável:**")
+        payload['natureza'] = await q("**7. Tipo penal / Natureza do caso (breve):**")
+
+        # Réu
+        payload['reu_nome'] = await q("**8. Nome do Réu / Investigado:**")
+        payload['reu_id'] = await q("**9. ID RP do Réu:**")
+        payload['reu_situacao'] = await q("**10. Situação atual do Réu** (Preso / Liberado / Fiança / Medidas cautelares):")
+
+        # Vítima
+        payload['vitima_nome'] = await q("**11. Nome da Vítima (se houver):**")
+        payload['vitima_id'] = await q("**12. ID RP da Vítima:**")
+        payload['vitima_comparecer'] = await q("**13. A vítima deseja comparecer?** (Sim/Não)")
+
+        # Testemunhas (livre)
+        payload['testemunhas'] = await q("**14. Testemunhas** (liste NOME - ID, se houver; se não houver, digite 'Nenhuma'):")
+
+        # Representantes e autoridades
+        payload['delegado_nome'] = await q("**15. Delegado / Autor da Representação (nome):**")
+        payload['promotor_nome'] = await q("**16. Promotor / MP (nome):**")
+        payload['advogado_nome'] = await q("**17. Advogado / Defensor (nome e OAB RP / ID):**")
+
+        # Motivo e documentos
+        payload['motivo'] = await q("**18. Motivo do Agendamento** (descreva brevemente por que a audiência é necessária):")
+        payload['documentos'] = await q("**19. Documentos anexos** (rel. delegado / laudos / provas / termos - liste ou digite 'Nenhum'):")
+
+        # Local / Preferências
+        payload['local_preferencia'] = await q("**20. Preferência de Local / Sala** (Fórum - Sala comum / Sala reservada / Sala de custódia / Remota):")
+
+        # Responsável
+        payload['responsavel_nome'] = await q("**21. Nome do Responsável pelo Pedido (quem está solicitando formalmente):**")
+        payload['responsavel_funcao'] = await q("**22. Cargo / Função do Responsável:**")
+        payload['responsavel_id_funcional'] = await q("**23. ID Funcional do Responsável:**")
+
+        # revisão
+        await dm.send("A seguir o resumo do agendamento. Confirme com `confirmar` ou cancele com `cancelar`.\n")
+        summary_text = format_summary(payload)
+        # envia em blocos se muito longo
+        for chunk in [summary_text[i:i+1900] for i in range(0, len(summary_text), 1900)]:
+            await dm.send(chunk)
+
+        confirm = await ask(author, dm, "Digite `confirmar` para salvar e enviar ao staff, ou `cancelar` para abortar.")
+        if confirm is None or confirm.lower() != "confirmar":
+            await dm.send("Processo cancelado. Nada foi salvo.")
+            return
+
+        # salva e publica
+        save_agendamento(payload)
+
+        # publica no canal de staff
+        guild_channel = bot.get_channel(STAFF_CHANNEL_ID)
+        if guild_channel:
+            # manda como mensagem com formatação
+            await guild_channel.send(summary_text)
+        else:
+            await dm.send("⚠️ Canal de staff não configurado corretamente. Agendamento salvo localmente.")
+
+        await dm.send("✅ Agendamento salvo e enviado ao staff. Obrigado.")
+        await ctx.message.add_reaction("✅")
+
+    except asyncio.CancelledError:
+        await dm.send("❌ Operação cancelada por solicitação ou por timeout.")
+    except Exception as e:
+        await dm.send(f"❌ Ocorreu um erro interno: {e}")
+        raise
+
+
+# Comando simples para checar saúde
+@bot.command(name="ping", help="Checa se o bot está online")
+async def ping(ctx):
+    await ctx.send(f"Pong! {round(bot.latency * 1000)}ms")
+
+
+# rodar bot
+if __name__ == "__main__":
+    bot.run(BOT_TOKEN)
